@@ -1,67 +1,281 @@
-# This is a basic workflow to help you get started with Actions
-
 name: Update Github Stats
+
+on:
+  schedule:
+    # 매일 KST 11:47 실행
+    - cron: '47 2 * * *'
+
+  workflow_dispatch:
 
 permissions:
   contents: write
 
-# Controls when the workflow will run
-on:
-  # Triggers the workflow on push or pull request events but only for the main branch
-  schedule:
-    - cron: "47 2 * * *"
+concurrency:
+  group: github-terminal-stats
+  cancel-in-progress: false
 
-  # Allows you to run this workflow manually from the Actions tab
-  workflow_dispatch:
-
-# A workflow run is made up of one or more jobs that can run sequentially or in parallel
 jobs:
-  # This workflow contains a single job called "build"
   build:
-    # The type of runner that the job will run on
     runs-on: ubuntu-latest
-    
-    strategy:
-      matrix:
-        node-version: [14.x]
 
-    # Steps represent a sequence of tasks that will be executed as part of the job
     steps:
-      # Checks-out your repository under $GITHUB_WORKSPACE, so your job can access it
-      - uses: actions/checkout@v3
+      # ==================================================
+      # 1. Repository Checkout
+      # ==================================================
+      - name: Checkout repository
+        uses: actions/checkout@v4
         with:
-          persist-credentials: true 
+          persist-credentials: true
           fetch-depth: 0
 
+      # ==================================================
+      # 2. Node.js 환경 설정
+      # ==================================================
       - name: Use Node.js 20
-        uses: actions/setup-node@v3
-        with: 
+        uses: actions/setup-node@v4
+        with:
           node-version: 20
-          cache: 'npm'
+          cache: npm
 
-      # Install requirements
+      # ==================================================
+      # 3. Dependencies 설치
+      # ==================================================
       - name: Install requirements
-        run: |
-          npm install
+        run: npm install
 
+      # ==================================================
+      # 4. Build
+      # ==================================================
       - name: Build
-        run: |
-          npm run build
-          
+        run: npm run build
+
+      # ==================================================
+      # 5. 기존 Terminal SVG 생성
+      # ==================================================
       - name: Generate Terminal SVG
-        run: |
-          GHT=${{ secrets.GHT }} node dist/bin/github-stats-terminal.js ${{ github.repository_owner }}
         env:
           GHT: ${{ secrets.GHT }}
-          
-      # Commiting
-      - name: Github Configurations
         run: |
-          git config --global user.name "Github Actions"
-          git config --global user.email "action@github.com"
+          node dist/bin/github-stats-terminal.js \
+            "${{ github.repository_owner }}"
 
-      - name: commiting generated terminal SVG
+      # ==================================================
+      # 6. 공유 Commit 통계 가져오기
+      # ==================================================
+      - name: Download shared commit stats
+        env:
+          GHT: ${{ secrets.GHT }}
         run: |
-          git add github_stats.svg
-          git commit -m "Github Stats updated 🎉" 
-          git push 
+          python3 - <<'PY'
+          import base64
+          import json
+          import os
+          from pathlib import Path
+          from urllib.request import Request, urlopen
+
+          TOKEN = os.environ["GHT"]
+
+          URL = (
+              "https://api.github.com/repos/"
+              "G-Jin12/G-Jin12/"
+              "contents/commit_stats.json"
+              "?ref=main"
+          )
+
+          request = Request(
+              URL,
+              headers={
+                  "Authorization": f"Bearer {TOKEN}",
+                  "Accept": "application/vnd.github+json",
+                  "X-GitHub-Api-Version": "2022-11-28",
+              },
+          )
+
+          with urlopen(
+              request,
+              timeout=60
+          ) as response:
+              result = json.load(response)
+
+          raw_content = base64.b64decode(
+              result["content"]
+          ).decode("utf-8")
+
+          stats = json.loads(raw_content)
+
+          if stats["username"] != "G-Jin12":
+              raise RuntimeError(
+                  "Unexpected commit stats username"
+              )
+
+          total = stats["total_commits"]
+
+          if type(total) is not int or total < 0:
+              raise RuntimeError(
+                  "Invalid total commit count"
+              )
+
+          if sum(stats["counts"].values()) != total:
+              raise RuntimeError(
+                  "Commit stats total mismatch"
+              )
+
+          Path("/tmp/commit_stats.json").write_text(
+              json.dumps(
+                  stats,
+                  ensure_ascii=False,
+                  indent=2
+              ),
+              encoding="utf-8",
+          )
+
+          print("Shared total commits:", total)
+          print("Time-of-day counts:", stats["counts"])
+          PY
+
+      # ==================================================
+      # 7. Terminal SVG의 Commits 숫자 동기화
+      # ==================================================
+      - name: Synchronize neofetch commit count
+        run: |
+          python3 - <<'PY'
+          import json
+          import re
+          from pathlib import Path
+          from xml.dom import minidom
+
+          stats = json.loads(
+              Path("/tmp/commit_stats.json").read_text(
+                  encoding="utf-8"
+              )
+          )
+
+          total = stats["total_commits"]
+
+          # 실제 GitHub 프로필에서 사용하는 SVG
+          svg_path = Path(
+              "terminals/user_profile.svg"
+          )
+
+          if not svg_path.is_file():
+              raise RuntimeError(
+                  f"SVG file not found: {svg_path}"
+              )
+
+          original = svg_path.read_text(
+              encoding="utf-8"
+          )
+
+          document = minidom.parseString(original)
+
+          updated_count = 0
+
+          def get_text(node):
+              return "".join(
+                  child.data
+                  for child in node.childNodes
+                  if child.nodeType in (
+                      child.TEXT_NODE,
+                      child.CDATA_SECTION_NODE
+                  )
+              )
+
+          # 각 애니메이션 심볼 안에서
+          # Commits: 라벨 다음 숫자 수정
+          for symbol in document.getElementsByTagName(
+              "symbol"
+          ):
+              elements = [
+                  node
+                  for node in symbol.childNodes
+                  if node.nodeType == node.ELEMENT_NODE
+              ]
+
+              for index, element in enumerate(elements):
+
+                  if element.localName != "text":
+                      continue
+
+                  label = get_text(element).strip()
+
+                  if label != "Commits:":
+                      continue
+
+                  for candidate in elements[index + 1:]:
+
+                      if candidate.localName != "text":
+                          continue
+
+                      value = get_text(candidate).strip()
+
+                      if not re.fullmatch(
+                          r"[\d,]+",
+                          value
+                      ):
+                          break
+
+                      for child in list(
+                          candidate.childNodes
+                      ):
+                          candidate.removeChild(child)
+
+                      candidate.appendChild(
+                          document.createTextNode(
+                              str(total)
+                          )
+                      )
+
+                      print(
+                          f"Commits: {value} -> {total}"
+                      )
+
+                      updated_count += 1
+                      break
+
+          if updated_count == 0:
+              raise RuntimeError(
+                  "No Commits field found in SVG"
+              )
+
+          updated = document.documentElement.toxml()
+
+          # XML 형식 재검증
+          minidom.parseString(updated)
+
+          svg_path.write_text(
+              updated,
+              encoding="utf-8",
+          )
+
+          print("===================================")
+          print("Shared commit total:", total)
+          print("Updated SVG:", svg_path)
+          print("Updated fields:", updated_count)
+          print("===================================")
+          PY
+
+      # ==================================================
+      # 8. Git 설정
+      # ==================================================
+      - name: Configure Git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      # ==================================================
+      # 9. SVG 변경 사항 Commit & Push
+      # ==================================================
+      - name: Commit and push terminal SVG
+        run: |
+          git add terminals/user_profile.svg
+
+          if [ -f github_stats.svg ]; then
+            git add github_stats.svg
+          fi
+
+          if ! git diff --cached --quiet; then
+            git commit -m "Synchronize GitHub commit stats"
+            git push
+          else
+            echo "No SVG changes detected"
+          fi
